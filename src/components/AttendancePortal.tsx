@@ -25,6 +25,7 @@ import {
   ShieldCheck,
   ChevronDown,
   CalendarCheck,
+  Lock,
 } from "lucide-react";
 import confetti from "canvas-confetti";
 import {
@@ -34,19 +35,13 @@ import {
   AttendanceSettings,
   KYOKUSHIN_BELT_OPTIONS,
   calculateDistanceMeters,
+  DEFAULT_ATTENDANCE_SETTINGS,
+  normalizeAttendanceSettings,
+  isWithinWitaSession,
 } from "@/lib/supabase";
 
 // Default settings if database table is not yet configured (Dojo Racing Makassar: Jl. Sukamaju 2, Tamamaung)
-const DEFAULT_SETTINGS: AttendanceSettings = {
-  open_time: "15:00",
-  close_time: "21:00",
-  dojo_lat: -5.140223, // Koordinat Resmi Dojo Racing Makassar
-  dojo_lng: 119.442611,
-  max_radius_meters: 50,
-  is_gps_enabled: true,
-  is_time_restriction_enabled: true,
-  timezone_label: "WITA",
-};
+const DEFAULT_SETTINGS: AttendanceSettings = DEFAULT_ATTENDANCE_SETTINGS;
 
 const INITIAL_MEMBERS: MemberRecord[] = [];
 
@@ -145,7 +140,10 @@ export default function AttendancePortal() {
   // Live WITA Clock
   const [currentTimeStr, setCurrentTimeStr] = useState("");
   const [currentDateStr, setCurrentDateStr] = useState("");
-  const [isWithinTime, setIsWithinTime] = useState(true);
+  const [isWithinTime, setIsWithinTime] = useState(() =>
+    isWithinWitaSession(DEFAULT_SETTINGS.open_time, DEFAULT_SETTINGS.close_time)
+  );
+  const isSessionClosed = Boolean(settings.is_time_restriction_enabled && !isWithinTime);
 
   // Success Modal
   const [successModalData, setSuccessModalData] = useState<AttendanceRecord | null>(null);
@@ -183,20 +181,11 @@ export default function AttendancePortal() {
       setCurrentTimeStr(time);
       setCurrentDateStr(date);
 
-      // Check if current time falls within open_time and close_time
-      if (settings.open_time && settings.close_time) {
-        const [openH, openM] = settings.open_time.split(":").map(Number);
-        const [closeH, closeM] = settings.close_time.split(":").map(Number);
-        const currentTotalMin = now.getHours() * 60 + now.getMinutes();
-        const openTotalMin = openH * 60 + (openM || 0);
-        const closeTotalMin = closeH * 60 + (closeM || 0);
-
-        if (settings.is_time_restriction_enabled) {
-          setIsWithinTime(currentTotalMin >= openTotalMin && currentTotalMin <= closeTotalMin);
-        } else {
-          setIsWithinTime(true);
-        }
-      }
+      // Check if current time falls within open_time and close_time in WITA
+      const withinSession = settings.is_time_restriction_enabled
+        ? isWithinWitaSession(settings.open_time, settings.close_time, now)
+        : true;
+      setIsWithinTime(withinSession);
     };
 
     updateClock();
@@ -204,13 +193,24 @@ export default function AttendancePortal() {
     return () => clearInterval(interval);
   }, [settings]);
 
+  // Auto-close confirmation modal if session ends while modal is open
+  useEffect(() => {
+    if (isSessionClosed && selectedMember) {
+      setSelectedMember(null);
+      showToast(
+        `Sesi latihan telah berakhir. Presensi hanya dibuka pukul ${settings.open_time} - ${settings.close_time} WITA.`,
+        "error"
+      );
+    }
+  }, [isSessionClosed, selectedMember, settings.open_time, settings.close_time]);
+
   // 2. Load Settings, Members, and Today Attendances from Supabase & LocalStorage (Realtime & Synced)
   const loadInitialData = useCallback(async () => {
     // 1. Settings
     try {
       const savedSettings = localStorage.getItem("rkc_attendance_settings");
       if (savedSettings) {
-        setSettings(JSON.parse(savedSettings));
+        setSettings(normalizeAttendanceSettings(JSON.parse(savedSettings), DEFAULT_SETTINGS));
       }
 
       try {
@@ -219,8 +219,9 @@ export default function AttendancePortal() {
           .select("*")
           .single();
         if (dbSettings) {
-          setSettings(dbSettings);
-          localStorage.setItem("rkc_attendance_settings", JSON.stringify(dbSettings));
+          const normalized = normalizeAttendanceSettings(dbSettings, DEFAULT_SETTINGS);
+          setSettings(normalized);
+          localStorage.setItem("rkc_attendance_settings", JSON.stringify(normalized));
         }
       } catch { }
 
@@ -235,8 +236,9 @@ export default function AttendancePortal() {
         if (configRow && configRow.address) {
           const parsedConfig = JSON.parse(configRow.address);
           if (parsedConfig && parsedConfig.dojo_lat) {
-            setSettings((prev) => ({ ...prev, ...parsedConfig }));
-            localStorage.setItem("rkc_attendance_settings", JSON.stringify({ ...parsedConfig }));
+            const normalized = normalizeAttendanceSettings(parsedConfig, DEFAULT_SETTINGS);
+            setSettings(normalized);
+            localStorage.setItem("rkc_attendance_settings", JSON.stringify(normalized));
           }
         }
       } catch { }
@@ -905,8 +907,14 @@ export default function AttendancePortal() {
       return;
     }
 
-    // Time restriction check
-    if (settings.is_time_restriction_enabled && !isWithinTime) {
+    // Time restriction check (fresh WITA check so outside-session check-in is never allowed)
+    const currentlyInSession = settings.is_time_restriction_enabled
+      ? isWithinWitaSession(settings.open_time, settings.close_time)
+      : true;
+
+    if (!currentlyInSession) {
+      setIsWithinTime(false);
+      setSelectedMember(null);
       showToast(
         `Presensi saat ini ditutup. Jam latihan: ${settings.open_time} - ${settings.close_time} WITA.`,
         "error"
@@ -1121,10 +1129,10 @@ export default function AttendancePortal() {
         </div>
 
         {/* Card 3: Location & Geolocation Radius 50m Status */}
-        <div className="bg-[#121216]/80 backdrop-blur-xl border border-white/15 rounded-2xl p-3.5 sm:p-4 shadow-xl flex items-center justify-between text-xs">
-          <div className="flex items-center gap-3">
+        <div className="bg-[#121216]/80 backdrop-blur-xl border border-white/15 rounded-2xl p-3.5 sm:p-4 shadow-xl flex items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
             <div
-              className={`w-8 h-8 rounded-xl flex items-center justify-center flex-shrink-0 ${distanceMeters !== null && distanceMeters <= settings.max_radius_meters
+              className={`w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0 ${distanceMeters !== null && distanceMeters <= settings.max_radius_meters
                 ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30"
                 : "bg-rose-500/20 text-rose-400 border border-rose-500/30"
                 }`}
@@ -1132,8 +1140,8 @@ export default function AttendancePortal() {
               <MapPin className="w-4 h-4" />
             </div>
 
-            <div>
-              <div className="font-bold flex items-center gap-1.5 text-xs sm:text-sm">
+            <div className="min-w-0 flex-1">
+              <div className="font-bold text-xs sm:text-sm leading-snug">
                 {isCheckingGPS ? (
                   <span className="text-gray-300">Mendeteksi lokasi GPS...</span>
                 ) : distanceMeters !== null ? (
@@ -1147,10 +1155,10 @@ export default function AttendancePortal() {
                     </span>
                   )
                 ) : (
-                  <span className="text-gray-400">Validasi Radius 50m Dojo</span>
+                  <span className="text-gray-400">Validasi Radius {settings.max_radius_meters}m Dojo</span>
                 )}
               </div>
-              <p className="text-[11px] text-gray-500 mt-0.5">
+              <p className="text-[11px] text-gray-500 mt-0.5 truncate">
                 Dojo Racing Makassar &bull; {userLocation?.accuracy ? `Akurasi ±${userLocation.accuracy}m` : "GPS Aktif"}
               </p>
             </div>
@@ -1161,11 +1169,11 @@ export default function AttendancePortal() {
               type="button"
               onClick={refreshGPS}
               disabled={isCheckingGPS}
-              className="p-1.5 sm:p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 transition-colors cursor-pointer flex items-center gap-1 text-[11px]"
+              className="px-2.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 active:scale-95 text-gray-200 hover:text-white border border-white/10 transition-all cursor-pointer flex items-center gap-1.5 text-[11px] font-semibold"
               title="Perbarui / Akuratkan Titik GPS"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isCheckingGPS ? "animate-spin text-red-500" : "text-gray-300"}`} />
-              <span className="hidden md:inline">Perbarui GPS</span>
+              <span>Cek GPS</span>
             </button>
 
             <span className="text-[10px] font-mono text-gray-400 bg-white/5 px-2.5 py-1 rounded-lg border border-white/10 hidden sm:inline-block">
@@ -1213,7 +1221,7 @@ export default function AttendancePortal() {
       {activeTab === "absen" && (
         <div className="space-y-4">
           {/* 1. Search Bar */}
-          <div className="bg-[#121216]/80 backdrop-blur-xl border border-white/15 rounded-2xl p-4 sm:p-5 shadow-xl space-y-3">
+          <div className="bg-[#121216]/80 backdrop-blur-xl border border-white/15 rounded-2xl p-3.5 sm:p-5 shadow-xl space-y-2.5 sm:space-y-3">
             <label className="block text-xs font-bold text-gray-200 uppercase tracking-wider">
               Cari Nama Karateka
             </label>
@@ -1225,9 +1233,8 @@ export default function AttendancePortal() {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Ketik nama murid/karateka (contoh: Faiz)..."
-                className="w-full bg-[#18181e]/80 text-white text-xs sm:text-sm rounded-xl py-3 pl-10 pr-10 border border-white/15 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 transition-all placeholder-gray-500 font-medium"
-                autoFocus
+                placeholder="Ketik nama murid/karateka..."
+                className="w-full bg-[#18181e]/80 text-white text-base sm:text-sm rounded-xl py-2.5 sm:py-3 pl-10 pr-10 border border-white/15 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 transition-all placeholder-gray-500 font-medium"
               />
               {searchQuery && (
                 <button
@@ -1240,24 +1247,36 @@ export default function AttendancePortal() {
             </div>
           </div>
 
-          {/* 2. List of Karateka directly below search bar (No hover effects) */}
-          <div className="bg-[#121216]/80 backdrop-blur-xl border border-white/15 rounded-2xl p-4 sm:p-5 shadow-xl space-y-3">
-            <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
-              <div className="flex items-center gap-2">
-                <UserCheck className="w-4 h-4 text-red-500" />
-                <span className="text-xs font-bold text-gray-200 uppercase tracking-wider">
+          {/* 2. List of Karateka directly below search bar */}
+          <div className="bg-[#121216]/80 backdrop-blur-xl border border-white/15 rounded-2xl p-3.5 sm:p-5 shadow-xl space-y-3">
+            <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <UserCheck className="w-4 h-4 text-red-500 flex-shrink-0" />
+                <span className="text-xs font-bold text-gray-200 uppercase tracking-wider truncate">
                   {searchQuery ? "Hasil Pencarian Karateka" : "Daftar Nama Karateka"}
                 </span>
               </div>
               <span
-                className="text-[11px] font-mono text-gray-300 bg-white/5 px-2 py-0.5 rounded-md border border-white/10"
+                className="text-[11px] font-mono text-gray-300 bg-white/5 px-2.5 py-0.5 rounded-md border border-white/10 flex-shrink-0"
                 suppressHydrationWarning
               >
                 {isMounted ? displayMembers.length : 0} Karateka
               </span>
             </div>
 
-            <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1 [scrollbar-width:thin]">
+            {isSessionClosed && (
+              <div className="p-3 sm:p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-start sm:items-center gap-3 text-xs">
+                <Lock className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5 sm:mt-0" />
+                <div className="min-w-0">
+                  <p className="font-bold text-amber-300 leading-snug">Presensi Ditutup (Di Luar Jam Sesi Latihan)</p>
+                  <p className="text-[11px] text-amber-200/80 mt-0.5 leading-relaxed">
+                    Karateka hanya dapat melakukan absen pada pukul {settings.open_time} - {settings.close_time} WITA.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-2.5 max-h-[56vh] sm:max-h-[420px] overflow-y-auto pr-1 [scrollbar-width:thin]">
               {displayMembers.length === 0 ? (
                 <div className="py-8 text-center text-gray-400 space-y-1">
                   <p className="text-xs">
@@ -1276,6 +1295,10 @@ export default function AttendancePortal() {
                       (a.member_id && m.member_id && a.member_id.toLowerCase() === m.member_id.toLowerCase()) ||
                       (a.member_name && m.full_name && a.member_name.toLowerCase().trim() === m.full_name.toLowerCase().trim())
                   );
+                  const branchLabel =
+                    m.dojo_branch && !m.dojo_branch.toLowerCase().startsWith("jl")
+                      ? m.dojo_branch
+                      : "Racing Kyokushin Club";
 
                   return (
                     <div
@@ -1285,44 +1308,66 @@ export default function AttendancePortal() {
                           showToast(`${m.full_name} sudah melakukan presensi hari ini!`, "info");
                           return;
                         }
+                        if (isSessionClosed) {
+                          showToast(
+                            `Tidak dapat absen di luar sesi latihan. Jam latihan: ${settings.open_time} - ${settings.close_time} WITA.`,
+                            "error"
+                          );
+                          return;
+                        }
                         setSelectedMember(m);
                       }}
-                      className={`p-3 sm:p-3.5 bg-[#18181e]/80 border rounded-xl flex items-center justify-between transition-all shadow-sm ${hasCheckedInToday
-                        ? "border-emerald-500/30 opacity-80 cursor-default"
-                        : "border-white/5 cursor-pointer hover:border-red-500/40"
+                      className={`p-3 sm:p-3.5 bg-[#18181e]/85 border rounded-2xl flex items-start sm:items-center justify-between gap-3 transition-all shadow-sm ${hasCheckedInToday
+                        ? "border-emerald-500/30 opacity-85 cursor-default"
+                        : isSessionClosed
+                        ? "border-amber-500/20 opacity-60 cursor-not-allowed"
+                        : "border-white/10 cursor-pointer hover:border-red-500/40 active:scale-[0.99]"
                         }`}
                     >
-                      <div className="flex items-center gap-3">
+                      <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
                         <div
-                          className={`w-9 h-9 rounded-full flex items-center justify-center font-extrabold text-sm flex-shrink-0 shadow-md ${hasCheckedInToday
+                          className={`w-10 h-10 rounded-full flex items-center justify-center font-extrabold text-sm flex-shrink-0 shadow-md ${hasCheckedInToday
                             ? "bg-emerald-600 text-white"
                             : "bg-gradient-to-br from-red-600 to-rose-700 text-white"
                             }`}
                         >
                           {hasCheckedInToday ? <Check className="w-5 h-5 text-white" /> : m.full_name.charAt(0)}
                         </div>
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <p className="text-xs sm:text-sm font-bold text-white">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className="text-sm font-bold text-white leading-tight break-words">
                               {m.full_name}
                             </p>
                             {hasCheckedInToday && (
-                              <span className="text-[10px] font-bold text-emerald-400 bg-emerald-950/70 border border-emerald-500/40 px-2 py-0.2 rounded-full flex items-center gap-1">
+                              <span className="text-[10px] font-bold text-emerald-400 bg-emerald-950/70 border border-emerald-500/40 px-2 py-0.5 rounded-full inline-flex items-center gap-1 flex-shrink-0">
                                 <CheckCircle2 className="w-3 h-3 text-emerald-400" /> Sudah Absen
                               </span>
                             )}
                           </div>
-                          <p className="text-[11px] text-gray-400 font-mono mt-0.5 flex items-center gap-1.5 flex-wrap">
-                            <span className="text-gray-300">
-                              {m.dojo_branch && !m.dojo_branch.toLowerCase().startsWith("jl") ? m.dojo_branch : "Racing Kyokushin Club"}
-                            </span>
-                            {m.age && <span className="text-gray-400 font-semibold">• {m.age} th</span>}
+
+                          <p className="text-[11px] text-gray-400 font-mono mt-1 flex items-center gap-1.5 flex-wrap">
+                            <span className="text-gray-300 truncate">{branchLabel}</span>
+                            {m.age && m.age !== "-" && (
+                              <span className="text-gray-400 font-semibold whitespace-nowrap">&bull; {m.age} th</span>
+                            )}
                           </p>
+
+                          {/* Mobile belt badge stacked cleanly below info */}
+                          <div className="mt-2 sm:hidden">
+                            <span
+                              className={`inline-block text-[10px] font-bold px-2.5 py-0.5 rounded-full border shadow-sm ${getBeltStyle(
+                                m.belt_level
+                              )}`}
+                            >
+                              {m.belt_level}
+                            </span>
+                          </div>
                         </div>
                       </div>
 
+                      {/* Desktop/tablet belt badge on the right */}
                       <span
-                        className={`text-[10px] sm:text-[11px] font-bold px-2.5 py-1 rounded-full border shadow-sm flex-shrink-0 ${getBeltStyle(
+                        className={`hidden sm:inline-flex text-[11px] font-bold px-2.5 py-1 rounded-full border shadow-sm flex-shrink-0 ${getBeltStyle(
                           m.belt_level
                         )}`}
                       >
@@ -1340,7 +1385,7 @@ export default function AttendancePortal() {
           {/* ======================================================== */}
           <AnimatePresence>
             {selectedMember && (
-              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md overflow-hidden touch-none select-none">
+              <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md overflow-y-auto select-none">
                 {/* Backdrop Overlay Click to Close */}
                 <div
                   className="absolute inset-0 cursor-pointer"
@@ -1382,7 +1427,7 @@ export default function AttendancePortal() {
 
                   {/* Member Details Card */}
                   <div className="relative z-10 bg-black/60 backdrop-blur-md p-4 rounded-2xl border border-white/15 space-y-3 shadow-xl">
-                    <div className="flex items-center justify-between gap-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                       <div className="flex items-center gap-3 min-w-0">
                         <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-red-600 to-rose-700 text-white flex items-center justify-center font-extrabold text-lg shadow-lg flex-shrink-0">
                           {selectedMember.full_name.charAt(0)}
@@ -1391,15 +1436,17 @@ export default function AttendancePortal() {
                           <h3 className="text-sm sm:text-base font-bold text-white truncate">
                             {selectedMember.full_name}
                           </h3>
-                          <p className="text-xs text-gray-400 font-mono mt-0.5 flex items-center gap-1.5">
+                          <p className="text-xs text-gray-400 font-mono mt-0.5 flex items-center gap-1.5 flex-wrap">
                             <span>{selectedMember.dojo_branch && !selectedMember.dojo_branch.toLowerCase().startsWith("jl") ? selectedMember.dojo_branch : "Racing Kyokushin Club"}</span>
-                            {selectedMember.age && <span className="text-gray-400 font-semibold">• {selectedMember.age} th</span>}
+                            {selectedMember.age && selectedMember.age !== "-" && (
+                              <span className="text-gray-400 font-semibold whitespace-nowrap">&bull; {selectedMember.age} th</span>
+                            )}
                           </p>
                         </div>
                       </div>
 
                       <span
-                        className={`text-[11px] font-bold px-3 py-1 rounded-full border shadow-md flex-shrink-0 ${getBeltStyle(
+                        className={`self-start sm:self-auto text-[11px] font-bold px-3 py-1 rounded-full border shadow-md flex-shrink-0 ${getBeltStyle(
                           selectedMember.belt_level
                         )}`}
                       >
@@ -1421,13 +1468,18 @@ export default function AttendancePortal() {
                     <button
                       type="button"
                       onClick={handleCheckIn}
-                      disabled={isSubmitting}
-                      className="w-full btn-shimmer bg-gradient-to-r from-red-600 via-rose-600 to-red-600 hover:from-red-500 hover:via-rose-500 hover:to-red-500 text-white font-black py-3.5 px-5 rounded-2xl shadow-[0_0_25px_rgba(220,38,38,0.55)] transition-all flex items-center justify-center gap-2.5 text-sm sm:text-base cursor-pointer disabled:opacity-50 tracking-wide uppercase italic font-display"
+                      disabled={isSubmitting || isSessionClosed}
+                      className="w-full btn-shimmer bg-gradient-to-r from-red-600 via-rose-600 to-red-600 hover:from-red-500 hover:via-rose-500 hover:to-red-500 text-white font-black py-3.5 px-5 rounded-2xl shadow-[0_0_25px_rgba(220,38,38,0.55)] transition-all flex items-center justify-center gap-2.5 text-sm sm:text-base cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed tracking-wide uppercase italic font-display"
                     >
                       {isSubmitting ? (
                         <>
                           <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                           <span>Mencatat Kehadiran...</span>
+                        </>
+                      ) : isSessionClosed ? (
+                        <>
+                          <Lock className="w-4 h-4" />
+                          <span>Sesi Latihan Tutup</span>
                         </>
                       ) : (
                         <>
@@ -1481,8 +1533,7 @@ export default function AttendancePortal() {
                       if (loginError) setLoginError("");
                     }}
                     placeholder="Contoh: RKC-2026-8500"
-                    className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-3 px-3.5 border border-white/15 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 transition-all font-medium uppercase placeholder:normal-case"
-                    autoFocus
+                    className="w-full bg-[#18181e] text-white text-base sm:text-sm rounded-xl py-3 px-3.5 border border-white/15 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 transition-all font-medium uppercase placeholder:normal-case"
                   />
                 </div>
 
@@ -1635,10 +1686,10 @@ export default function AttendancePortal() {
                     {filteredMemberHistory.map((rec, i) => (
                       <div
                         key={rec.id || i}
-                        className="p-3.5 sm:p-4 hover:bg-white/[0.02] transition-colors flex items-center justify-between gap-3"
+                        className="p-3.5 sm:p-4 hover:bg-white/[0.02] transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
                       >
-                        <div className="space-y-0.5">
-                          <div className="flex items-center gap-2">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <span className="font-bold text-white text-xs sm:text-sm">
                               {new Date(rec.date_str).toLocaleDateString("id-ID", {
                                 weekday: "long",
@@ -1661,9 +1712,9 @@ export default function AttendancePortal() {
                           )}
                         </div>
 
-                        <div>
+                        <div className="self-start sm:self-auto flex-shrink-0">
                           <span
-                            className={`text-[11px] font-bold px-2.5 py-1 rounded-lg ${rec.status === "Hadir"
+                            className={`inline-block text-[11px] font-bold px-2.5 py-1 rounded-lg ${rec.status === "Hadir"
                               ? "bg-emerald-950/80 text-emerald-300 border border-emerald-500/40"
                               : "bg-rose-950/80 text-rose-300 border border-rose-500/40"
                               }`}

@@ -63,6 +63,8 @@ import {
   AttendanceRecord,
   AttendanceSettings,
   calculateDistanceMeters,
+  DEFAULT_ATTENDANCE_SETTINGS,
+  normalizeAttendanceSettings,
 } from "@/lib/supabase";
 import { getBeltStyle } from "@/components/AttendancePortal";
 import dynamic from "next/dynamic";
@@ -141,16 +143,7 @@ function parseMotivation(text: string = "") {
   };
 }
 
-const DEFAULT_SETTINGS: AttendanceSettings = {
-  open_time: "15:00",
-  close_time: "21:00",
-  dojo_lat: -5.140223, // Titik Akurat Dojo Racing Makassar (Jl. Sukamaju 2, Tamamaung)
-  dojo_lng: 119.442611,
-  max_radius_meters: 50,
-  is_gps_enabled: true,
-  is_time_restriction_enabled: true,
-  timezone_label: "WITA",
-};
+const DEFAULT_SETTINGS: AttendanceSettings = DEFAULT_ATTENDANCE_SETTINGS;
 
 const INITIAL_MEMBERS_DATA: MemberRecord[] = [];
 
@@ -513,6 +506,23 @@ export default function KuzuAdminPage() {
     dojo_branch: "Racing Kyokushin Club",
     gender: "Laki-laki",
     is_active: true,
+  });
+
+  // Manual Student / Registration Modal state
+  const [isManualStudentModalOpen, setIsManualStudentModalOpen] = useState(false);
+  const [isSavingManualStudent, setIsSavingManualStudent] = useState(false);
+  const [manualStudentForm, setManualStudentForm] = useState({
+    full_name: "",
+    gender: "Laki-laki",
+    birth_date: "",
+    age: "",
+    whatsapp: "",
+    address: "",
+    status: "Pelajar",
+    institution: "",
+    registration_status: "Diterima",
+    belt_level: "Sabuk Putih (Kyu 10)",
+    motivation: "",
   });
 
   // Manual Attendance Modal state
@@ -1092,14 +1102,15 @@ export default function KuzuAdminPage() {
     try {
       const saved = localStorage.getItem("rkc_attendance_settings");
       if (saved) {
-        setAttendanceSettings(JSON.parse(saved));
+        setAttendanceSettings(normalizeAttendanceSettings(JSON.parse(saved), DEFAULT_SETTINGS));
       }
 
       try {
         const { data } = await supabase.from("attendance_settings").select("*").single();
         if (data) {
-          setAttendanceSettings(data as AttendanceSettings);
-          localStorage.setItem("rkc_attendance_settings", JSON.stringify(data));
+          const normalized = normalizeAttendanceSettings(data, DEFAULT_SETTINGS);
+          setAttendanceSettings(normalized);
+          localStorage.setItem("rkc_attendance_settings", JSON.stringify(normalized));
         }
       } catch { }
 
@@ -1114,8 +1125,9 @@ export default function KuzuAdminPage() {
         if (configRow && configRow.address) {
           const parsed = JSON.parse(configRow.address);
           if (parsed && parsed.dojo_lat) {
-            setAttendanceSettings((prev) => ({ ...prev, ...parsed }));
-            localStorage.setItem("rkc_attendance_settings", JSON.stringify(parsed));
+            const normalized = normalizeAttendanceSettings(parsed, DEFAULT_SETTINGS);
+            setAttendanceSettings(normalized);
+            localStorage.setItem("rkc_attendance_settings", JSON.stringify(normalized));
           }
         }
       } catch { }
@@ -1176,12 +1188,24 @@ export default function KuzuAdminPage() {
       // Save local
       localStorage.setItem("rkc_attendance_settings", JSON.stringify(attendanceSettings));
 
-      // Save Supabase attendance_settings table
+      // Save Supabase attendance_settings table (support both schema variants)
       try {
-        await supabase.from("attendance_settings").upsert({
+        const { error: upsertErr } = await supabase.from("attendance_settings").upsert({
           ...attendanceSettings,
-          id: attendanceSettings.id || "default_settings",
+          id: attendanceSettings.id || "default",
         });
+        if (upsertErr) {
+          await supabase.from("attendance_settings").upsert({
+            id: attendanceSettings.id || "default",
+            dojo_lat: attendanceSettings.dojo_lat,
+            dojo_lng: attendanceSettings.dojo_lng,
+            dojo_radius_meters: attendanceSettings.max_radius_meters,
+            is_strict_radius: attendanceSettings.is_gps_enabled,
+            schedule_start: attendanceSettings.open_time,
+            schedule_end: attendanceSettings.close_time,
+            is_attendance_open: true,
+          });
+        }
       } catch { }
 
       // Universal cloud fallback in registrations table so all browsers receive it
@@ -1605,6 +1629,171 @@ export default function KuzuAdminPage() {
       status: "Hadir",
       notes: "",
     });
+  };
+
+  // Open & Reset Manual Student Modal
+  const openManualStudentModal = () => {
+    setManualStudentForm({
+      full_name: "",
+      gender: "Laki-laki",
+      birth_date: "",
+      age: "",
+      whatsapp: "",
+      address: "",
+      status: "Pelajar",
+      institution: "",
+      registration_status: "Diterima",
+      belt_level: "Sabuk Putih (Kyu 10)",
+      motivation: "",
+    });
+    setIsManualStudentModalOpen(true);
+  };
+
+  // Auto-calculate age when birth date changes
+  const handleManualBirthDateChange = (birthDateValue: string) => {
+    let computedAge = manualStudentForm.age;
+    if (birthDateValue) {
+      const birth = new Date(birthDateValue);
+      if (!Number.isNaN(birth.getTime())) {
+        const today = new Date();
+        let years = today.getFullYear() - birth.getFullYear();
+        const m = today.getMonth() - birth.getMonth();
+        if (m < 0 || (m === 0 && today.getDate() < birth.getDate())) {
+          years--;
+        }
+        if (years >= 0 && years <= 120) {
+          computedAge = String(years);
+        }
+      }
+    }
+    setManualStudentForm((prev) => ({
+      ...prev,
+      birth_date: birthDateValue,
+      age: computedAge,
+    }));
+  };
+
+  // Save Manual Student (Registration + Auto-enroll Member when Diterima)
+  const handleSaveManualStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = manualStudentForm.full_name.trim();
+    if (!trimmedName) {
+      showAlert("Data Tidak Lengkap", "Nama lengkap murid wajib diisi!", "warning");
+      return;
+    }
+
+    setIsSavingManualStudent(true);
+    const regId = `RKC-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const motivationText = manualStudentForm.motivation.trim() || manualStudentForm.belt_level || "Input Manual Admin";
+
+    const registrationPayload = {
+      reg_id: regId,
+      full_name: trimmedName,
+      gender: manualStudentForm.gender || "Laki-laki",
+      birth_date: manualStudentForm.birth_date || "2000-01-01",
+      age: manualStudentForm.age.trim() || "-",
+      address: manualStudentForm.address.trim() || "-",
+      whatsapp: manualStudentForm.whatsapp.trim() || "-",
+      status: manualStudentForm.status || "Pelajar",
+      institution: manualStudentForm.institution.trim() || null,
+      motivation: motivationText,
+      registration_status: manualStudentForm.registration_status || "Diterima",
+    };
+
+    const localRecord: RegistrationRecord = {
+      ...registrationPayload,
+      created_at: new Date().toISOString(),
+    };
+
+    // Unblacklist if previously deleted
+    try {
+      const cleanPhone = registrationPayload.whatsapp.replace(/\D/g, "");
+      const delRegs = getDeletedRegistrations().filter(
+        (d) => d !== regId.toLowerCase() && (cleanPhone ? d !== cleanPhone : true)
+      );
+      localStorage.setItem("rkc_deleted_registrations", JSON.stringify(delRegs));
+
+      const delMems = getDeletedMembers().filter(
+        (d) => d !== regId.toLowerCase() && d !== trimmedName.toLowerCase()
+      );
+      localStorage.setItem("rkc_deleted_members", JSON.stringify(delMems));
+    } catch { }
+
+    setRegistrationStatusOverride(regId, registrationPayload.registration_status);
+
+    let supabaseErrorMsg: string | null = null;
+    try {
+      const { data, error } = await supabase
+        .from("registrations")
+        .insert([registrationPayload])
+        .select();
+
+      if (error) {
+        supabaseErrorMsg = error.message;
+      } else if (data && data[0]) {
+        localRecord.id = data[0].id;
+        localRecord.created_at = data[0].created_at || localRecord.created_at;
+      }
+    } catch (err: any) {
+      supabaseErrorMsg = err?.message || "Gagal terhubung ke Supabase";
+    }
+
+    setRecords((prev) => {
+      const updated = [localRecord, ...prev];
+      localStorage.setItem("rkc_offline_registrations", JSON.stringify(updated));
+      return updated;
+    });
+
+    if (registrationPayload.registration_status === "Diterima") {
+      const memberToSave: MemberRecord = {
+        id: `mem-${regId}`,
+        member_id: regId,
+        full_name: trimmedName,
+        belt_level: manualStudentForm.belt_level || "Sabuk Putih (Kyu 10)",
+        phone: registrationPayload.whatsapp,
+        dojo_branch: "Racing Kyokushin Club",
+        gender: registrationPayload.gender,
+        age: registrationPayload.age,
+        is_active: true,
+        joined_date: new Date().toISOString().split("T")[0],
+      };
+
+      setAdminMembers((prev) => {
+        const updated = [memberToSave, ...prev];
+        localStorage.setItem("rkc_members_list", JSON.stringify(updated));
+        return updated;
+      });
+
+      try {
+        const { error: memberError } = await supabase.from("members").upsert(memberToSave);
+        if (memberError && !supabaseErrorMsg) {
+          supabaseErrorMsg = memberError.message;
+        }
+      } catch (err: any) {
+        if (!supabaseErrorMsg) {
+          supabaseErrorMsg = err?.message || "Gagal sinkron Master Anggota";
+        }
+      }
+    }
+
+    setIsSavingManualStudent(false);
+    setIsManualStudentModalOpen(false);
+
+    if (supabaseErrorMsg) {
+      showAlert(
+        "Tersimpan Lokal (Database Perlu Cek)",
+        `Data murid "${trimmedName}" (${regId}) disimpan di browser, namun Supabase mengembalikan pesan: ${supabaseErrorMsg}`,
+        "warning"
+      );
+    } else {
+      showAlert(
+        "Murid Berhasil Ditambahkan",
+        registrationPayload.registration_status === "Diterima"
+          ? `"${trimmedName}" (${regId}) berhasil ditambahkan ke Data Pendaftar & Master Anggota.`
+          : `"${trimmedName}" (${regId}) berhasil ditambahkan ke Data Pendaftar.`,
+        "success"
+      );
+    }
   };
 
   // Update status (Baru, Dihubungi, Diterima, Ditolak)
@@ -2582,14 +2771,25 @@ export default function KuzuAdminPage() {
                   </span>
                 </div>
 
-                <button
-                  onClick={fetchRegistrations}
-                  disabled={refreshing}
-                  className="p-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-gray-200 flex items-center gap-1.5 transition-colors cursor-pointer"
-                  title="Segarkan Data"
-                >
-                  <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin text-red-500" : "text-gray-300"}`} />
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={openManualStudentModal}
+                    className="px-3.5 py-2.5 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-xs font-bold flex items-center gap-1.5 transition-all shadow-md shadow-red-950/40 cursor-pointer"
+                    title="Tambah Nama Murid Secara Manual"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Tambah Murid</span>
+                  </button>
+
+                  <button
+                    onClick={fetchRegistrations}
+                    disabled={refreshing}
+                    className="p-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-gray-200 flex items-center gap-1.5 transition-colors cursor-pointer"
+                    title="Segarkan Data"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin text-red-500" : "text-gray-300"}`} />
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -2727,7 +2927,7 @@ export default function KuzuAdminPage() {
                   <p className="text-sm">Memuat data pendaftar dari Supabase...</p>
                 </div>
               ) : filteredRecords.length === 0 ? (
-                <div className="py-16 text-center text-gray-400 space-y-2">
+                <div className="py-16 text-center text-gray-400 space-y-3 px-4">
                   <Users className="w-10 h-10 text-gray-600 mx-auto" />
                   <p className="text-base font-semibold text-gray-300">Belum Ada Data Pendaftar</p>
                   <p className="text-xs text-gray-500 max-w-sm mx-auto">
@@ -2735,6 +2935,18 @@ export default function KuzuAdminPage() {
                       ? "Formulir pendaftaran belum menerima submission atau tabel database baru diinisialisasi."
                       : "Tidak ada data yang cocok dengan kriteria pencarian / filter Anda."}
                   </p>
+                  {records.length === 0 && (
+                    <div className="pt-2">
+                      <button
+                        type="button"
+                        onClick={openManualStudentModal}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-xs font-bold shadow-lg shadow-red-950/40 transition-all cursor-pointer"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>Tambah Murid Manual</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
@@ -4448,6 +4660,229 @@ export default function KuzuAdminPage() {
                   <span>Chat WhatsApp</span>
                 </button>
               </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Modal: Tambah Murid Manual */}
+      <AnimatePresence>
+        {isManualStudentModalOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md overflow-hidden h-[100dvh] w-full no-print">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setIsManualStudentModalOpen(false)}
+              className="fixed inset-0"
+            />
+
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 20 }}
+              className="relative w-full max-w-lg max-h-[90dvh] bg-[#121216] border border-white/10 rounded-3xl overflow-hidden shadow-2xl z-10 flex flex-col"
+            >
+              <div
+                className="w-full p-4 text-white flex items-center justify-between border-b border-white/10 shrink-0"
+                style={{
+                  backgroundImage: "url('/images/bgpopupberhasil.png')",
+                  backgroundSize: "cover",
+                  backgroundPosition: "center",
+                }}
+              >
+                <div className="flex items-center gap-2.5">
+                  <Users className="w-5 h-5 text-white" />
+                  <h3 className="font-extrabold text-sm sm:text-base">
+                    Tambah Murid Manual
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsManualStudentModalOpen(false)}
+                  className="p-1 rounded-full hover:bg-black/30 text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveManualStudent} className="p-5 space-y-4 text-xs sm:text-sm overflow-y-auto">
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-gray-300">
+                    Nama Lengkap Murid <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={manualStudentForm.full_name}
+                    onChange={(e) => setManualStudentForm({ ...manualStudentForm, full_name: e.target.value })}
+                    placeholder="Contoh: Ahmad Fauzan"
+                    className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-2.5 px-3 border border-white/15 focus:outline-none focus:border-red-500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-gray-300">
+                      Jenis Kelamin
+                    </label>
+                    <select
+                      value={manualStudentForm.gender}
+                      onChange={(e) => setManualStudentForm({ ...manualStudentForm, gender: e.target.value })}
+                      className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-2.5 px-3 border border-white/15 focus:outline-none focus:border-red-500"
+                    >
+                      <option value="Laki-laki">Laki-laki</option>
+                      <option value="Perempuan">Perempuan</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-gray-300">
+                      No. WhatsApp
+                    </label>
+                    <input
+                      type="text"
+                      value={manualStudentForm.whatsapp}
+                      onChange={(e) => setManualStudentForm({ ...manualStudentForm, whatsapp: e.target.value })}
+                      placeholder="08123456789"
+                      className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-2.5 px-3 border border-white/15 focus:outline-none focus:border-red-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-gray-300">
+                      Tanggal Lahir
+                    </label>
+                    <input
+                      type="date"
+                      value={manualStudentForm.birth_date}
+                      onChange={(e) => handleManualBirthDateChange(e.target.value)}
+                      className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-2.5 px-3 border border-white/15 focus:outline-none focus:border-red-500"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-gray-300">
+                      Usia (Tahun)
+                    </label>
+                    <input
+                      type="text"
+                      value={manualStudentForm.age}
+                      onChange={(e) => setManualStudentForm({ ...manualStudentForm, age: e.target.value })}
+                      placeholder="Contoh: 17"
+                      className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-2.5 px-3 border border-white/15 focus:outline-none focus:border-red-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-gray-300">
+                      Kategori Status
+                    </label>
+                    <select
+                      value={manualStudentForm.status}
+                      onChange={(e) => setManualStudentForm({ ...manualStudentForm, status: e.target.value })}
+                      className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-2.5 px-3 border border-white/15 focus:outline-none focus:border-red-500"
+                    >
+                      <option value="Pelajar">Pelajar / Mahasiswa</option>
+                      <option value="Pekerja">Pekerja / Karyawan</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-gray-300">
+                      Sekolah / Instansi
+                    </label>
+                    <input
+                      type="text"
+                      value={manualStudentForm.institution}
+                      onChange={(e) => setManualStudentForm({ ...manualStudentForm, institution: e.target.value })}
+                      placeholder="Nama sekolah / kantor"
+                      className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-2.5 px-3 border border-white/15 focus:outline-none focus:border-red-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-gray-300">
+                    Alamat Domisili
+                  </label>
+                  <input
+                    type="text"
+                    value={manualStudentForm.address}
+                    onChange={(e) => setManualStudentForm({ ...manualStudentForm, address: e.target.value })}
+                    placeholder="Alamat lengkap murid"
+                    className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-2.5 px-3 border border-white/15 focus:outline-none focus:border-red-500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-gray-300">
+                      Status Onboarding
+                    </label>
+                    <select
+                      value={manualStudentForm.registration_status}
+                      onChange={(e) => setManualStudentForm({ ...manualStudentForm, registration_status: e.target.value })}
+                      className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-2.5 px-3 border border-white/15 focus:outline-none focus:border-red-500"
+                    >
+                      <option value="Diterima">Diterima (Masuk Master Anggota)</option>
+                      <option value="Baru">Baru (Calon Murid)</option>
+                      <option value="Dihubungi">Dihubungi</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-gray-300">
+                      Tingkatan Sabuk
+                    </label>
+                    <select
+                      value={manualStudentForm.belt_level}
+                      onChange={(e) => setManualStudentForm({ ...manualStudentForm, belt_level: e.target.value })}
+                      className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-2.5 px-3 border border-white/15 focus:outline-none focus:border-red-500"
+                    >
+                      {BELT_OPTIONS.map((b) => (
+                        <option key={b} value={b}>
+                          {b}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-gray-300">
+                    Catatan / Motivasi (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={manualStudentForm.motivation}
+                    onChange={(e) => setManualStudentForm({ ...manualStudentForm, motivation: e.target.value })}
+                    placeholder="Contoh: Murid lama pindahan, ikut latihan rutin"
+                    className="w-full bg-[#18181e] text-white text-xs sm:text-sm rounded-xl py-2.5 px-3 border border-white/15 focus:outline-none focus:border-red-500"
+                  />
+                </div>
+
+                <div className="pt-2 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsManualStudentModalOpen(false)}
+                    className="flex-1 py-2.5 bg-white/5 hover:bg-white/10 text-gray-300 rounded-xl text-xs font-semibold cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingManualStudent}
+                    className="flex-1 py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 disabled:opacity-60 text-white rounded-xl text-xs font-bold transition-all shadow-md cursor-pointer"
+                  >
+                    {isSavingManualStudent ? "Menyimpan..." : "Simpan Murid"}
+                  </button>
+                </div>
+              </form>
             </motion.div>
           </div>
         )}
