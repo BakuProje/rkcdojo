@@ -1265,14 +1265,11 @@ export default function AttendancePortal() {
             </div>
 
             {isSessionClosed && (
-              <div className="p-3 sm:p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-start sm:items-center gap-3 text-xs">
-                <Lock className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5 sm:mt-0" />
-                <div className="min-w-0">
-                  <p className="font-bold text-amber-300 leading-snug">Presensi Ditutup (Di Luar Jam Sesi Latihan)</p>
-                  <p className="text-[11px] text-amber-200/80 mt-0.5 leading-relaxed">
-                    Karateka hanya dapat melakukan absen pada pukul {settings.open_time} - {settings.close_time} WITA.
-                  </p>
-                </div>
+              <div className="p-3 sm:p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs">
+                <p className="font-bold text-amber-300 leading-snug">Presensi Ditutup (Di Luar Jam Sesi Latihan)</p>
+                <p className="text-[11px] text-amber-200/80 mt-0.5 leading-relaxed">
+                  Karateka hanya dapat melakukan absen pada pukul {settings.open_time} - {settings.close_time} WITA.
+                </p>
               </div>
             )}
 
